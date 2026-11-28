@@ -248,15 +248,22 @@ export async function POST(request) {
       for (const item of requestedItems) {
         const productId = String(item.productId || "");
         const quantity = Number(item.quantity);
+        const discountPercentValue = item.discountPercent ?? 0;
+        const discountPercent = Number(discountPercentValue);
+        const validDiscountPrecision = discountPercentValue === "" || /^\d+(?:\.\d{1,2})?$/.test(String(discountPercentValue));
         if (!safeObjectId(productId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000000) return Response.json({ error: "Each product needs a valid positive whole quantity." }, { status: 400 });
-        quantityByProduct.set(productId, (quantityByProduct.get(productId) || 0) + quantity);
+        if (!validDiscountPrecision || !Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 100) return Response.json({ error: "Each product discount must be between 0% and 100%, with up to two decimal places." }, { status: 400 });
+        const existing = quantityByProduct.get(productId);
+        if (existing && existing.discountPercent !== discountPercent) return Response.json({ error: "A product can only have one discount percentage per bill." }, { status: 400 });
+        quantityByProduct.set(productId, { quantity: (existing?.quantity || 0) + quantity, discountPercent });
       }
-      if ([...quantityByProduct.values()].reduce((sum, quantity) => sum + quantity, 0) > 1000000) return Response.json({ error: "A bill cannot contain more than 1,000,000 units." }, { status: 400 });
+      if ([...quantityByProduct.values()].reduce((sum, item) => sum + item.quantity, 0) > 1000000) return Response.json({ error: "A bill cannot contain more than 1,000,000 units." }, { status: 400 });
       const productIds = [...quantityByProduct.keys()];
       const productRows = await products.find({ _id: { $in: productIds.map(objectId) }, active: true }).toArray();
       const productById = new Map(productRows.map((product) => [product._id.toString(), product]));
       if (productById.size !== productIds.length) return Response.json({ error: "One or more products are no longer available." }, { status: 404 });
-      const discount = Math.round(Number(body.discount || 0) * 100) / 100;
+      const invoiceDiscount = Math.round(Number(Array.isArray(body.items) ? 0 : body.discount || 0) * 100) / 100;
+      const hasLineDiscount = [...quantityByProduct.values()].some((item) => item.discountPercent > 0);
       const taxPercent = Number(body.taxPercent || 0);
       const paymentMethod = String(body.paymentMethod || "cash");
       const customerName = String(body.customerName || "").trim().slice(0, 120);
@@ -264,8 +271,8 @@ export async function POST(request) {
       const customerPhone = suppliedPhone ? normalizeIndianPhone(suppliedPhone) : "";
       const customerAddress = String(body.customerAddress || "").trim().slice(0, 500);
       if ((Array.isArray(body.items) && (!customerName || !customerPhone)) || (suppliedPhone && !customerPhone)) return Response.json({ error: "Enter a customer name and a valid Indian phone number (10 digits)." }, { status: 400 });
-      if (!numeric(discount, 0) || discount > 10000000 || !numeric(taxPercent, 0) || taxPercent > 28 || !["cash", "upi", "card", "bank"].includes(paymentMethod)) return Response.json({ error: "Invalid discount, tax, or payment method." }, { status: 400 });
-      if (discount > 0 && identity.role !== "SUPER_ADMIN" && !identity.permissions?.includes("billing")) return Response.json({ error: "Discounts require billing permission." }, { status: 403 });
+      if (!numeric(invoiceDiscount, 0) || invoiceDiscount > 10000000 || !numeric(taxPercent, 0) || taxPercent > 28 || !["cash", "upi", "card", "bank"].includes(paymentMethod)) return Response.json({ error: "Invalid discount, tax, or payment method." }, { status: 400 });
+      if ((invoiceDiscount > 0 || hasLineDiscount) && identity.role !== "SUPER_ADMIN" && !identity.permissions?.includes("billing")) return Response.json({ error: "Discounts require billing permission." }, { status: 403 });
       const idempotencyKey = body.idempotencyKey === undefined ? "" : String(body.idempotencyKey);
       if (idempotencyKey && !/^[a-f0-9-]{36}$/i.test(idempotencyKey)) return Response.json({ error: "Invalid invoice request key." }, { status: 400 });
       if (idempotencyKey) {
@@ -280,33 +287,46 @@ export async function POST(request) {
       try {
         await session.withTransaction(async () => {
           const items = [];
-          for (const [productId, quantity] of quantityByProduct) {
+          for (const [productId, requested] of quantityByProduct) {
+            const { quantity, discountPercent } = requested;
             const product = productById.get(productId);
             const eligible = await batches.find({ shopId, productId, availableQty: { $gt: 0 }, expiryDate: { $gt: now } }, { session }).sort({ expiryDate: 1, createdAt: 1 }).toArray();
             if (eligible.reduce((sum, batch) => sum + batch.availableQty, 0) < quantity) throw new Error(`Insufficient unexpired stock for ${product.name}.`);
             let remaining = quantity;
-            let subtotal = 0;
+            let grossSubtotal = 0;
             for (const batch of eligible) {
               if (!remaining) break;
               const take = Math.min(remaining, batch.availableQty);
               const result = await batches.updateOne({ _id: batch._id, availableQty: { $gte: take } }, { $inc: { availableQty: -take, soldQty: take }, $set: { updatedAt: now } }, { session });
               if (!result.modifiedCount) throw new Error("Stock changed during sale; retry the transaction.");
               const unitPrice = Number(batch.unitPrice) || Number(product.unitPrice) || 0;
-              subtotal += unitPrice * take;
+              grossSubtotal += unitPrice * take;
               remaining -= take;
             }
-            items.push({ productId, productName: product.name, productSku: product.sku || "", quantity, subtotal: Math.round(subtotal * 100) / 100, unitPrice: Math.round((subtotal / quantity) * 100) / 100 });
+            const subtotalCents = Math.round(grossSubtotal * 100);
+            const unitPriceCents = Math.round(subtotalCents / quantity);
+            const discountBasisPoints = Math.round(discountPercent * 100);
+            const discountCents = Math.round(subtotalCents * discountBasisPoints / 10000);
+            const discountPerUnitCents = Math.round(unitPriceCents * discountBasisPoints / 10000);
+            items.push({ productId, productName: product.name, productSku: product.sku || "", quantity, subtotal: subtotalCents / 100, unitPrice: unitPriceCents / 100, discountPercent, discountPerUnit: discountPerUnitCents / 100, discountedUnitPrice: (unitPriceCents - discountPerUnitCents) / 100, discountAmount: discountCents / 100, total: (subtotalCents - discountCents) / 100 });
           }
-          const subtotal = items.reduce((sum, item) => sum + item.subtotal, 0);
-          if (discount < 0 || discount > subtotal) throw new Error("Invoice discount cannot exceed the subtotal.");
-          const taxableAmount = Math.max(0, subtotal - discount);
-          const taxAmount = Math.round(taxableAmount * taxPercent) / 100;
-          const total = Math.round((taxableAmount + taxAmount) * 100) / 100;
+          const subtotalCents = items.reduce((sum, item) => sum + Math.round(item.subtotal * 100), 0);
+          const lineDiscountCents = items.reduce((sum, item) => sum + Math.round(item.discountAmount * 100), 0);
+          const invoiceDiscountCents = Math.round(invoiceDiscount * 100);
+          const discountCents = lineDiscountCents + invoiceDiscountCents;
+          if (discountCents > subtotalCents) throw new Error("Discount cannot exceed the subtotal.");
+          const taxableCents = Math.max(0, subtotalCents - discountCents);
+          const taxCents = Math.round(taxableCents * taxPercent / 100);
+          const totalCents = taxableCents + taxCents;
+          const subtotal = subtotalCents / 100;
+          const discount = discountCents / 100;
+          const taxAmount = taxCents / 100;
+          const total = totalCents / 100;
           saleId = new ObjectId();
           invoiceNumber = `SS-${now.toISOString().slice(0, 10).replaceAll("-", "")}-${saleId.toString().slice(-6).toUpperCase()}`;
-          saleRecord = { _id: saleId, invoiceNumber, shopId, productId: items[0].productId, quantity: items.reduce((sum, item) => sum + item.quantity, 0), items, subtotal, discount, taxPercent, taxAmount, total, customerName, customerPhone, customerAddress, paymentMethod, createdAt: now, actorId: identity.id, actorName: identity.name, ...(idempotencyKey ? { idempotencyKey } : {}) };
+          saleRecord = { _id: saleId, invoiceNumber, shopId, productId: items[0].productId, quantity: items.reduce((sum, item) => sum + item.quantity, 0), items, subtotal, discount, invoiceDiscount: invoiceDiscountCents / 100, taxPercent, taxAmount, total, customerName, customerPhone, customerAddress, paymentMethod, createdAt: now, actorId: identity.id, actorName: identity.name, ...(idempotencyKey ? { idempotencyKey } : {}) };
           await db.collection("sales").insertOne(saleRecord, { session });
-          await audit.insertOne({ action: "SALE_COMPLETED", actorId: identity.id, actorName: identity.name, actorRole: identity.role, shopId, reference: saleId.toString(), createdAt: now, changes: { products: items.map(({ productName, quantity }) => ({ productName, quantity })), subtotal, discount, taxPercent, total, invoiceNumber } }, { session });
+          await audit.insertOne({ action: "SALE_COMPLETED", actorId: identity.id, actorName: identity.name, actorRole: identity.role, shopId, reference: saleId.toString(), createdAt: now, changes: { products: items.map(({ productName, quantity, discountPercent }) => ({ productName, quantity, discountPercent })), subtotal, discount, taxPercent, total, invoiceNumber } }, { session });
         });
       } finally { await session.endSession(); }
       return Response.json({ ok: true, id: saleId.toString(), invoiceNumber, total: saleRecord.total, sale: { ...saleRecord, _id: saleId.toString() } }, { status: 201 });
