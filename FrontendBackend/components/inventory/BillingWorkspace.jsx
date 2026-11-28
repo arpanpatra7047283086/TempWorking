@@ -13,7 +13,6 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
   const [customerPhone, setCustomerPhone] = useState("");
   const [customerAddress, setCustomerAddress] = useState("");
   const [cart, setCart] = useState([]);
-  const [discount, setDiscount] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("cash");
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -51,11 +50,16 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
       remaining -= take;
     }
     const unitPrice = item.quantity ? Math.round((lineSubtotal / item.quantity) * 100) / 100 : stock.unitPrice || Number(product?.unitPrice) || 0;
-    return { ...item, product, stock, unitPrice, subtotal: Math.round(lineSubtotal * 100) / 100 };
+    const subtotal = Math.round(lineSubtotal * 100) / 100;
+    const discountPercent = Number(item.discountPercent) || 0;
+    const discountAmount = Math.round(subtotal * discountPercent) / 100;
+    const discountPerUnit = Math.round(unitPrice * discountPercent) / 100;
+    const discountedUnitPrice = Math.max(0, Math.round((unitPrice - discountPerUnit) * 100) / 100);
+    return { ...item, product, stock, unitPrice, subtotal, discountInput: item.discountPercent, discountPercent, discountPerUnit, discountedUnitPrice, discountAmount, total: Math.max(0, subtotal - discountAmount) };
   }).filter((item) => item.product);
   const totalItems = cartItems.reduce((sum, item) => sum + item.quantity, 0);
   const subtotal = cartItems.reduce((sum, item) => sum + item.subtotal, 0);
-  const discountAmount = Number(discount) || 0;
+  const discountAmount = cartItems.reduce((sum, item) => sum + item.discountAmount, 0);
   const total = Math.max(0, subtotal - discountAmount);
 
   function addProduct(productId) {
@@ -63,7 +67,7 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
       const stock = stockByProduct[productId]?.quantity || 0;
       const found = current.find((item) => item.productId === productId);
       if (found) return current.map((item) => item.productId === productId ? { ...item, quantity: Math.min(stock, item.quantity + 1) } : item);
-      return [...current, { productId, quantity: 1 }];
+      return [...current, { productId, quantity: 1, discountPercent: 0 }];
     });
   }
 
@@ -73,6 +77,15 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
       const quantity = Math.min(stockByProduct[productId]?.quantity || 0, item.quantity + delta);
       return quantity > 0 ? [{ ...item, quantity }] : [];
     }));
+  }
+
+  function changeDiscount(productId, value) {
+    const discountPercent = value === "" ? "" : String(Math.round(Math.min(100, Math.max(0, Number(value) || 0)) * 100) / 100);
+    setCart((current) => current.map((item) => item.productId === productId ? { ...item, discountPercent } : item));
+  }
+
+  function resetEmptyDiscount(productId) {
+    setCart((current) => current.map((item) => item.productId === productId && item.discountPercent === "" ? { ...item, discountPercent: 0 } : item));
   }
 
   async function exportHistory() {
@@ -104,7 +117,7 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
 
   async function createBill(event) {
     event.preventDefault();
-    if (!activeShopId || !cartItems.length || !customerName.trim() || !customerPhone.trim() || discountAmount > subtotal || discountAmount < 0 || busy) return;
+    if (!activeShopId || !cartItems.length || !customerName.trim() || !customerPhone.trim() || busy) return;
     setBusy(true);
     setError("");
     const requestKey = idempotencyKey || globalThis.crypto.randomUUID();
@@ -116,11 +129,10 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
         body: JSON.stringify({
           action: "sale",
           shopId: activeShopId,
-          items: cartItems.map(({ productId, quantity }) => ({ productId, quantity })),
+          items: cartItems.map(({ productId, quantity, discountPercent }) => ({ productId, quantity, discountPercent: Number(discountPercent) || 0 })),
           customerName,
           customerPhone,
           customerAddress,
-          discount: discountAmount,
           paymentMethod,
           idempotencyKey: requestKey,
         }),
@@ -131,7 +143,6 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
       setCustomerName("");
       setCustomerPhone("");
       setCustomerAddress("");
-      setDiscount("");
       setPaymentMethod("cash");
       setIdempotencyKey("");
       setHistoryOpen(false);
@@ -190,19 +201,17 @@ export default function BillingWorkspace({ shopId, shops, products, batches, sal
 
         <aside className="surface-card billing-preview" aria-labelledby="bill-preview-title">
           <div className="billing-preview-heading"><h3 id="bill-preview-title">Bill Preview</h3><span>{activeShopId ? shops.find((shop) => shop._id === activeShopId)?.name : "Select a store"}</span></div>
-          {cartItems.length ? <div className="billing-cart-list"><div className="billing-cart-columns" aria-hidden="true"><span>Product</span><span>Qty</span><span>Disc %</span><span>Total</span></div>{cartItems.map((item) => <div className="billing-cart-item" key={item.productId}><div className="billing-cart-product"><strong>{item.product.name}</strong><small>{money(item.unitPrice)}/pc</small></div><div className="billing-quantity-control" aria-label={`${item.product.name} quantity`}><button type="button" aria-label={`Decrease ${item.product.name} quantity`} onClick={() => changeQuantity(item.productId, -1)}><Minus size={13} /></button><span>{item.quantity}</span><button type="button" aria-label={`Increase ${item.product.name} quantity`} disabled={item.quantity >= item.stock.quantity} onClick={() => changeQuantity(item.productId, 1)}><Plus size={13} /></button><button className="billing-remove" type="button" aria-label={`Remove ${item.product.name}`} onClick={() => setCart((current) => current.filter((line) => line.productId !== item.productId))}><Trash2 size={13} /></button></div><span className="billing-item-discount">—</span><strong className="billing-line-total">{money(item.subtotal)}</strong></div>)}</div> : <div className="billing-cart-empty"><ShoppingBag size={23} /><span>Add products to preview this bill.</span></div>}
+          {cartItems.length ? <div className="billing-cart-list"><div className="billing-cart-columns" aria-hidden="true"><span>Product</span><span>Qty</span><span>Discount %</span><span>Total</span></div>{cartItems.map((item) => <div className="billing-cart-item" key={item.productId}><div className="billing-cart-product"><strong>{item.product.name}</strong><small>{money(item.unitPrice)}/pc</small>{item.discountPercent > 0 && <small className="billing-savings">Save {item.discountPercent}% · {money(item.discountedUnitPrice)}/pc after discount</small>}</div><div className="billing-quantity-control" aria-label={`${item.product.name} quantity`}><button type="button" aria-label={`Decrease ${item.product.name} quantity`} onClick={() => changeQuantity(item.productId, -1)}><Minus size={13} /></button><span>{item.quantity}</span><button type="button" aria-label={`Increase ${item.product.name} quantity`} disabled={item.quantity >= item.stock.quantity} onClick={() => changeQuantity(item.productId, 1)}><Plus size={13} /></button><button className="billing-remove" type="button" aria-label={`Remove ${item.product.name}`} onClick={() => setCart((current) => current.filter((line) => line.productId !== item.productId))}><Trash2 size={13} /></button></div><label className="billing-item-discount-control"><span className="sr-only">Discount percent for {item.product.name}</span><input aria-label={`Discount percent for ${item.product.name}`} type="number" min="0" max="100" step="0.01" value={item.discountInput} disabled={!canDiscount} onChange={(event) => changeDiscount(item.productId, event.target.value)} onBlur={() => resetEmptyDiscount(item.productId)} /><span aria-hidden="true">%</span></label><strong className="billing-line-total">{money(item.total)}</strong></div>)}</div> : <div className="billing-cart-empty"><ShoppingBag size={23} /><span>Add products to preview this bill.</span></div>}
           {cartItems.length > 0 && <div className="billing-edit-controls">
-            {canDiscount ? <label>Invoice discount (₹)<input aria-label="Invoice discount in rupees" type="number" min="0" max={subtotal.toFixed(2)} step="0.01" value={discount} onChange={(event) => setDiscount(event.target.value)} placeholder="0.00" /></label> : <p className="billing-permission-note">Discounts require billing permission.</p>}
-            {canDiscount && <p className="billing-math-note">Applied before tax. Maximum discount: {money(subtotal)}.</p>}
+            {!canDiscount && <p className="billing-permission-note">Discounts require billing permission. The discount fields are read-only.</p>}
             <label>Payment method<select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="cash">Cash</option><option value="upi">UPI</option><option value="card">Card</option><option value="bank">Bank transfer</option></select></label>
           </div>}
-          <div className="billing-totals"><div><span>Items</span><strong>{totalItems}</strong></div><div><span>Subtotal</span><strong>{money(subtotal)}</strong></div>{discountAmount > 0 && <div><span>Invoice discount</span><strong>−{money(discountAmount)}</strong></div>}<div className="billing-grand-total"><span>Grand total</span><strong>{money(total)}</strong></div></div>
+          <div className="billing-totals"><div><span>Items</span><strong>{totalItems}</strong></div><div><span>Subtotal</span><strong>{money(subtotal)}</strong></div>{discountAmount > 0 && <div><span>Discount</span><strong>−{money(discountAmount)}</strong></div>}<div className="billing-grand-total"><span>Grand total</span><strong>{money(total)}</strong></div></div>
           {error && <p className="form-error billing-submit-error" role="alert">{error}</p>}
-          <button className="primary-button billing-submit" type="button" disabled={busy || !cartItems.length || !customerName.trim() || !customerPhone.trim() || !activeShopId || discountAmount < 0 || discountAmount > subtotal} onClick={createBill}>{busy ? "Saving invoice…" : <><FileText size={16} /> Generate invoice</>}</button>
+          <button className="primary-button billing-submit" type="button" disabled={busy || !cartItems.length || !customerName.trim() || !customerPhone.trim() || !activeShopId} onClick={createBill}>{busy ? "Saving invoice…" : <><FileText size={16} /> Generate invoice</>}</button>
           {(!customerName.trim() || !customerPhone.trim() || !cartItems.length) && <p className="billing-payment-note">Add a customer name, phone number, and at least one product to generate an invoice.</p>}
-          {discountAmount > subtotal && <p className="form-error" role="alert">Discount cannot exceed the subtotal.</p>}
           {!activeShopId && <p className="billing-shop-warning">Choose an active store before billing.</p>}
-          {(cartItems.length > 0 || customerName || customerPhone || customerAddress) && <button className="billing-clear-button" type="button" onClick={() => { if (!window.confirm("Clear this bill and customer details?")) return; setCart([]); setCustomerName(""); setCustomerPhone(""); setCustomerAddress(""); setDiscount(""); setError(""); }}>Clear bill</button>}
+          {(cartItems.length > 0 || customerName || customerPhone || customerAddress) && <button className="billing-clear-button" type="button" onClick={() => { if (!window.confirm("Clear this bill and customer details?")) return; setCart([]); setCustomerName(""); setCustomerPhone(""); setCustomerAddress(""); setError(""); }}>Clear bill</button>}
         </aside>
       </div>
     </>}
