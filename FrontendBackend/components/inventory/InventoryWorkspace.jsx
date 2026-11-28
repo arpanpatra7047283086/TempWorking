@@ -2,7 +2,7 @@
 
 import useSWR from "swr";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertTriangle, ArrowDownToLine, ArrowLeftRight, ArrowUpRight, Boxes, Building2, ChevronDown, CircleDollarSign, ClipboardList, LogOut, Package, Pencil, Plus, Search, ShoppingCart, Trash2, Users, X } from "lucide-react";
+import { Activity, AlertTriangle, ArrowDownToLine, ArrowLeftRight, ArrowUpRight, Boxes, Building2, ChevronDown, CircleDollarSign, ClipboardList, LogOut, Menu, Package, Pencil, Plus, Search, ShoppingCart, Trash2, Users, X } from "lucide-react";
 import InventoryLoadingBackdrop from "./InventoryLoadingBackdrop.jsx";
 import { PageLoadingIndicator } from "../page-refresh-overlay.jsx";
 
@@ -24,6 +24,7 @@ const navItems = [
 
 export default function InventoryWorkspace({ user, onSignOut }) {
   const [section, setSection] = useState("overview");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const accountRef = useRef(null);
   const [shopId, setShopId] = useState("");
@@ -55,6 +56,15 @@ export default function InventoryWorkspace({ user, onSignOut }) {
     setNoticeVersion((version) => version + 1);
   }
   const { data, error, isLoading, mutate } = useSWR(`/api/inventory${shopId ? `?shopId=${encodeURIComponent(shopId)}` : ""}`, fetcher, { revalidateOnFocus: true });
+
+  useEffect(() => {
+    if (!mobileNavOpen) return undefined;
+    const closeOnEscape = (event) => {
+      if (event.key === "Escape") setMobileNavOpen(false);
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [mobileNavOpen]);
 
   useEffect(() => {
     if (!accountOpen) return undefined;
@@ -251,15 +261,16 @@ export default function InventoryWorkspace({ user, onSignOut }) {
 
   return (
     <div className={`inventory-shell ${user.role === "EMPLOYEE" ? "employee-shell" : ""}`}>
-      <aside className="inventory-sidebar">
+      <aside className={`inventory-sidebar ${mobileNavOpen ? "mobile-open" : ""}`} id="inventory-navigation">
         <a className="inventory-brand" href="/inventory" aria-label="SS Supplement operations home"><span className="brand-monogram">SS</span><span><strong>SS SUPPLEMENT</strong><small>STORE OPERATIONS</small></span></a>
         <div className="side-caption">WORKSPACE</div>
-        <nav className="side-nav" aria-label="Operations navigation">{visibleNav.map(({ id, label, icon: Icon }) => <button key={id} className={section === id ? "active" : ""} type="button" onClick={() => setSection(id)}><Icon size={17} />{label}{id === "inventory" && metrics.lowStockCount > 0 && <em>{metrics.lowStockCount}</em>}</button>)}</nav>
+        <nav className="side-nav" aria-label="Operations navigation">{visibleNav.map(({ id, label, icon: Icon }) => <button key={id} className={section === id ? "active" : ""} type="button" onClick={() => { setSection(id); setMobileNavOpen(false); }}><Icon size={17} />{label}{id === "inventory" && metrics.lowStockCount > 0 && <em>{metrics.lowStockCount}</em>}</button>)}</nav>
         <div className="sidebar-bottom"><div className="shop-selector-label">ACTIVE LOCATION</div><label className="shop-select-wrap"><Building2 size={15} /><select aria-label="Choose shop" value={shopId} onChange={(event) => { setShopId(event.target.value); setAuditPage(1); setSalesPage(1); }}><option value="">{user.role === "SUPER_ADMIN" ? "All shops" : "Assigned shops"}</option>{shops.map((shop) => <option key={shop._id} value={shop._id}>{shop.name}</option>)}</select><ChevronDown size={14} /></label><div className="sidebar-user"><span className="user-avatar">{(user.name || "S").slice(0, 1).toUpperCase()}</span><span className="user-meta"><strong>{user.name}</strong><small>{user.role === "SUPER_ADMIN" ? "Super Admin" : activeShop?.name || "Shop Employee"}</small></span><button className="icon-button" onClick={onSignOut} type="button" aria-label="Sign out"><LogOut size={16} /></button></div></div>
       </aside>
+      {mobileNavOpen && <button className="inventory-mobile-backdrop" type="button" aria-label="Close navigation menu" onClick={() => setMobileNavOpen(false)} />}
 
       <main className="inventory-main">
-        <header className="inventory-topbar"><div className="crumb">SS Supplement <span>/</span> <strong>{visibleNav.find((item) => item.id === section)?.label || "Overview"}</strong></div><div className="topbar-actions"><span className="secure-indicator"><i /> Secure workspace</span><div className="inventory-account-wrap" ref={accountRef}><button className="inventory-account-button" type="button" aria-expanded={accountOpen} aria-controls="inventory-account-menu" onClick={() => setAccountOpen((open) => !open)}><span><strong>{user.name || user.email || "Your account"}</strong><small>Product workspace</small></span><ChevronDown size={17} aria-hidden="true" /></button>{accountOpen && <div className="inventory-account-menu" id="inventory-account-menu"><p className="inventory-account-label">Your account</p><a href="/" onClick={() => setAccountOpen(false)}>Home</a><a href="/inventory" onClick={() => setAccountOpen(false)}>Dashboard</a><a href="/workspace#profile" onClick={() => setAccountOpen(false)}>Profile</a><a href="/workspace#settings" onClick={() => setAccountOpen(false)}>Settings</a><button className="inventory-account-signout" type="button" onClick={() => { setAccountOpen(false); onSignOut(); }}><LogOut size={16} aria-hidden="true" /> Sign out</button></div>}</div></div></header>
+        <header className="inventory-topbar"><button className="inventory-mobile-toggle" type="button" aria-label={mobileNavOpen ? "Close navigation menu" : "Open navigation menu"} aria-expanded={mobileNavOpen} aria-controls="inventory-navigation" onClick={() => setMobileNavOpen((open) => !open)}><Menu size={18} /></button><div className="crumb">SS Supplement <span>/</span> <strong>{visibleNav.find((item) => item.id === section)?.label || "Overview"}</strong></div><div className="topbar-actions"><span className="secure-indicator"><i /> Secure workspace</span><div className="inventory-account-wrap" ref={accountRef}><button className="inventory-account-button" type="button" aria-expanded={accountOpen} aria-controls="inventory-account-menu" onClick={() => setAccountOpen((open) => !open)}><span><strong>{user.name || user.email || "Your account"}</strong><small>Product workspace</small></span><ChevronDown size={17} aria-hidden="true" /></button>{accountOpen && <div className="inventory-account-menu" id="inventory-account-menu"><p className="inventory-account-label">Your account</p><a href="/" onClick={() => setAccountOpen(false)}>Home</a><a href="/inventory" onClick={() => setAccountOpen(false)}>Dashboard</a><a href="/workspace#profile" onClick={() => setAccountOpen(false)}>Profile</a><a href="/workspace#settings" onClick={() => setAccountOpen(false)}>Settings</a><button className="inventory-account-signout" type="button" onClick={() => { setAccountOpen(false); onSignOut(); }}><LogOut size={16} aria-hidden="true" /> Sign out</button></div>}</div></div></header>
         <div className="page-content">
           {user.role === "EMPLOYEE" && section === "overview" && <section className="employee-welcome" aria-label="Employee dashboard welcome"><div className="employee-welcome-copy"><span className="employee-welcome-kicker">YOUR STORE WORKSPACE</span><h1>Welcome back, <strong>{user.name?.split(" ")[0] || "teammate"}!</strong></h1><p>Keep your supplement store running smoothly. Review stock, expiry dates, and today&apos;s activity.</p></div><div className="employee-welcome-art" aria-hidden="true"><span className="welcome-sun" /><span className="welcome-building"><i /><i /><i /></span><span className="welcome-box box-one" /><span className="welcome-box box-two" /></div></section>}
           <div className="page-heading"><div><p className="eyebrow">{activeShop?.name || (user.role === "SUPER_ADMIN" ? "BUSINESS OVERVIEW" : "YOUR STORE")}</p><h1>{section === "overview" ? (user.role === "SUPER_ADMIN" ? "Good business starts here." : "Shop Dashboard") : section === "shops" ? "Store locations" : section === "employees" ? "Team access" : section === "transfers" ? "Stock transfers" : section === "inventory" ? "Products" : section === "billing" ? "Billing & sales" : section === "expiry" ? "Expiry management" : "Recent activity"}</h1><p className="heading-subtitle">{section === "overview" ? (user.role === "SUPER_ADMIN" ? "A live view of stock and performance across your stores." : "A live view of the products, stock levels, and expiry dates at your shop.") : section === "shops" ? "Review store locations and their current operations." : section === "employees" ? "Invite teammates and manage their shop permissions." : section === "transfers" ? "Dispatch and receive stock between store locations." : section === "inventory" ? "Manage your supplement catalogue, batch quantities, and expiry dates." : section === "billing" ? "Review shop sales, revenue, and customer invoices." : section === "expiry" ? "Review expiring batches before they reach the shelf." : "A traceable record of recent inventory changes."}</p></div><div className="heading-actions"><span className="date-chip">{new Intl.DateTimeFormat("en-IN", { weekday: "short", day: "numeric", month: "short", year: "numeric" }).format(new Date())}</span>{user.role === "EMPLOYEE" && section === "overview" && user.permissions?.includes("inventory") && <button className="primary-button" type="button" disabled={!shops.length} onClick={() => setDialog("create-product")}><Plus size={16} /> Add product</button>}{user.role === "SUPER_ADMIN" && section === "shops" && <button className="primary-button" type="button" onClick={() => setDialog("create-shop")}><Plus size={16} /> Add shop</button>}{user.role === "SUPER_ADMIN" && section === "employees" && <button className="primary-button" type="button" onClick={() => setDialog("create-employee")}><Plus size={16} /> Add employee</button>}{user.role === "SUPER_ADMIN" && section === "transfers" && <button className="primary-button" type="button" onClick={() => setDialog("transfer")}><Plus size={16} /> New transfer</button>}{section === "expiry" && <button className="outline-button" type="button" onClick={exportExpiryRows}>Export CSV</button>}{section === "inventory" && (user.role === "SUPER_ADMIN" || user.permissions?.includes("inventory")) && <button className="primary-button" type="button" onClick={() => setDialog("create-product")}><Plus size={16} /> Add product</button>}</div></div>
@@ -268,10 +279,10 @@ export default function InventoryWorkspace({ user, onSignOut }) {
           {error && !notice && !dataErrorDismissed && <ActionToast key={`inventory-error-${error.message}`} message={error.message} type="error" onClose={() => setDataErrorDismissed(true)} />}
           {section === "overview" && user.role !== "SUPER_ADMIN" && <>
             <section className="metric-grid" aria-label="Shop inventory summary">
-              <Metric icon={Package} label="Products" value={metrics.productCount ?? "—"} caption={`${metrics.stockUnits ?? 0} units on hand`} />
-              <Metric icon={CircleDollarSign} label="Inventory value" value={money(metrics.stockValue)} caption="At recorded purchase cost" />
-              <Metric icon={AlertTriangle} label="Near expiry" value={metrics.nearExpiryCount ?? 0} caption="Within the next 30 days" />
-              <Metric icon={Package} label="Low stock" value={metrics.lowStockCount ?? 0} caption="Items to review" />
+              <Metric icon={Package} label="Products" value={metrics.productCount ?? "—"} caption={`${metrics.stockUnits ?? 0} units on hand`} onClick={() => setSection("inventory")} />
+              <Metric icon={CircleDollarSign} label="Inventory value" value={money(metrics.stockValue)} caption="At recorded purchase cost" onClick={() => setSection("inventory")} />
+              <Metric icon={AlertTriangle} label="Near expiry" value={metrics.nearExpiryCount ?? 0} caption="Within the next 30 days" onClick={() => setSection("expiry")} />
+              <Metric icon={Package} label="Low stock" value={metrics.lowStockCount ?? 0} caption="Items to review" onClick={() => setSection("inventory")} />
             </section>
             <section className="surface-card table-card shop-dashboard-products">
               <div className="table-toolbar"><div><h2>Shop products</h2><p>Current batches and availability for your assigned shop.</p></div><span className="record-count">{batches.length} batches</span></div>
@@ -319,7 +330,7 @@ export default function InventoryWorkspace({ user, onSignOut }) {
   );
 }
 
-function Metric({ icon: Icon, label, value, caption }) { return <article className="metric-card"><span className="metric-icon"><Icon size={18} /></span><span className="metric-label">{label}</span><strong>{value}</strong><small>{caption}</small></article>; }
+function Metric({ icon: Icon, label, value, caption, onClick }) { const content = <><span className="metric-icon"><Icon size={18} /></span><span className="metric-label">{label}</span><strong>{value}</strong><small>{caption}</small></>; return onClick ? <button className="metric-card metric-action" type="button" onClick={onClick}>{content}</button> : <article className="metric-card">{content}</article>; }
 function ActionToast({ message, type, onClose }) {
   const Icon = type === "success" ? ClipboardList : AlertTriangle;
   const heading = type === "success" ? "Action complete" : type === "warning" ? "Action needed" : "Action failed";
