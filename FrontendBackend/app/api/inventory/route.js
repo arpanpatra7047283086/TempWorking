@@ -6,6 +6,12 @@ export const dynamic = "force-dynamic";
 
 const numeric = (value, minimum = 1) => Number.isFinite(Number(value)) && Number(value) >= minimum;
 const productUnits = new Set(["pcs", "g", "kg", "ml", "l"]);
+const normalizeIndianPhone = (value) => {
+  let digits = String(value || "").replace(/\D/g, "");
+  if (digits.startsWith("91") && digits.length === 12) digits = digits.slice(2);
+  else if (digits.startsWith("0") && digits.length === 11) digits = digits.slice(1);
+  return digits.length === 10 && /^[6-9]/.test(digits) ? `+91${digits}` : "";
+};
 const dayStart = () => { const date = new Date(); date.setUTCHours(0, 0, 0, 0); return date; };
 let indexPromise;
 
@@ -18,6 +24,7 @@ async function ensureIndexes(db) {
     db.collection("product_batches").createIndex({ shopId: 1, expiryDate: 1 }),
     db.collection("purchases").createIndex({ shopId: 1, createdAt: -1 }),
     db.collection("sales").createIndex({ shopId: 1, createdAt: -1 }),
+    db.collection("sales").createIndex({ actorId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: "string" } } }),
     db.collection("audit_logs").createIndex({ shopId: 1, createdAt: -1 }),
   ]);
   await indexPromise;
@@ -75,8 +82,10 @@ export async function GET(request) {
 export async function POST(request) {
   const identity = await currentIdentity();
   if (!identity) return Response.json({ error: "Unauthorized" }, { status: 401 });
+  let requestBody;
   try {
     const body = await request.json();
+    requestBody = body;
     const db = await database();
     await ensureIndexes(db);
     const shops = db.collection("shops");
@@ -247,15 +256,22 @@ export async function POST(request) {
       const productRows = await products.find({ _id: { $in: productIds.map(objectId) }, active: true }).toArray();
       const productById = new Map(productRows.map((product) => [product._id.toString(), product]));
       if (productById.size !== productIds.length) return Response.json({ error: "One or more products are no longer available." }, { status: 404 });
-      const discount = Number(body.discount || 0);
+      const discount = Math.round(Number(body.discount || 0) * 100) / 100;
       const taxPercent = Number(body.taxPercent || 0);
       const paymentMethod = String(body.paymentMethod || "cash");
       const customerName = String(body.customerName || "").trim().slice(0, 120);
-      const customerPhone = String(body.customerPhone || "").trim().slice(0, 40);
+      const suppliedPhone = String(body.customerPhone || "").trim().slice(0, 40);
+      const customerPhone = suppliedPhone ? normalizeIndianPhone(suppliedPhone) : "";
       const customerAddress = String(body.customerAddress || "").trim().slice(0, 500);
-      if (Array.isArray(body.items) && (!customerName || !/^[+()\d\s-]{7,40}$/.test(customerPhone) || customerPhone.replace(/\D/g, "").length < 7)) return Response.json({ error: "Enter a customer name and a valid phone number." }, { status: 400 });
+      if ((Array.isArray(body.items) && (!customerName || !customerPhone)) || (suppliedPhone && !customerPhone)) return Response.json({ error: "Enter a customer name and a valid Indian phone number (10 digits)." }, { status: 400 });
       if (!numeric(discount, 0) || discount > 10000000 || !numeric(taxPercent, 0) || taxPercent > 28 || !["cash", "upi", "card", "bank"].includes(paymentMethod)) return Response.json({ error: "Invalid discount, tax, or payment method." }, { status: 400 });
       if (discount > 0 && identity.role !== "SUPER_ADMIN" && !identity.permissions?.includes("billing")) return Response.json({ error: "Discounts require billing permission." }, { status: 403 });
+      const idempotencyKey = body.idempotencyKey === undefined ? "" : String(body.idempotencyKey);
+      if (idempotencyKey && !/^[a-f0-9-]{36}$/i.test(idempotencyKey)) return Response.json({ error: "Invalid invoice request key." }, { status: 400 });
+      if (idempotencyKey) {
+        const existing = await db.collection("sales").findOne({ actorId: identity.id, idempotencyKey });
+        if (existing) return Response.json({ ok: true, id: existing._id.toString(), invoiceNumber: existing.invoiceNumber, total: existing.total, sale: { ...existing, _id: existing._id.toString() } }, { status: 200 });
+      }
       const client = db.client;
       const session = client.startSession();
       let saleId;
@@ -282,12 +298,13 @@ export async function POST(request) {
             items.push({ productId, productName: product.name, productSku: product.sku || "", quantity, subtotal: Math.round(subtotal * 100) / 100, unitPrice: Math.round((subtotal / quantity) * 100) / 100 });
           }
           const subtotal = items.reduce((sum, item) => sum + item.subtotal, 0);
+          if (discount < 0 || discount > subtotal) throw new Error("Invoice discount cannot exceed the subtotal.");
           const taxableAmount = Math.max(0, subtotal - discount);
           const taxAmount = Math.round(taxableAmount * taxPercent) / 100;
           const total = Math.round((taxableAmount + taxAmount) * 100) / 100;
           saleId = new ObjectId();
           invoiceNumber = `SS-${now.toISOString().slice(0, 10).replaceAll("-", "")}-${saleId.toString().slice(-6).toUpperCase()}`;
-          saleRecord = { _id: saleId, invoiceNumber, shopId, productId: items[0].productId, quantity: items.reduce((sum, item) => sum + item.quantity, 0), items, subtotal, discount, taxPercent, taxAmount, total, customerName, customerPhone, customerAddress, paymentMethod, createdAt: now, actorId: identity.id, actorName: identity.name };
+          saleRecord = { _id: saleId, invoiceNumber, shopId, productId: items[0].productId, quantity: items.reduce((sum, item) => sum + item.quantity, 0), items, subtotal, discount, taxPercent, taxAmount, total, customerName, customerPhone, customerAddress, paymentMethod, createdAt: now, actorId: identity.id, actorName: identity.name, ...(idempotencyKey ? { idempotencyKey } : {}) };
           await db.collection("sales").insertOne(saleRecord, { session });
           await audit.insertOne({ action: "SALE_COMPLETED", actorId: identity.id, actorName: identity.name, actorRole: identity.role, shopId, reference: saleId.toString(), createdAt: now, changes: { products: items.map(({ productName, quantity }) => ({ productName, quantity })), subtotal, discount, taxPercent, total, invoiceNumber } }, { session });
         });
@@ -296,8 +313,16 @@ export async function POST(request) {
     }
     return Response.json({ error: "Unsupported inventory action." }, { status: 400 });
   } catch (error) {
-    if (error?.code === 11000) return Response.json({ error: "That SKU, barcode, or shop batch already exists." }, { status: 409 });
-    const status = /Insufficient|Stock changed|different expiry/.test(error.message) ? 409 : 500;
+    if (error?.code === 11000 && requestBody?.action === "sale" && typeof requestBody.idempotencyKey === "string") {
+      try {
+        const existing = await (await database()).collection("sales").findOne({ actorId: identity.id, idempotencyKey: requestBody.idempotencyKey });
+        if (existing) return Response.json({ ok: true, id: existing._id.toString(), invoiceNumber: existing.invoiceNumber, total: existing.total, sale: { ...existing, _id: existing._id.toString() } }, { status: 200 });
+      } catch (retryError) {
+        console.error("Invoice retry lookup failed:", retryError);
+      }
+    }
+    if (error?.code === 11000) return Response.json({ error: "That SKU, barcode, shop batch, or invoice request already exists." }, { status: 409 });
+    const status = /discount cannot exceed/i.test(error.message) ? 400 : /Insufficient|Stock changed|different expiry/.test(error.message) ? 409 : 500;
     if (status === 500) console.error("Inventory operation failed:", error);
     return Response.json({ error: status === 500 ? "Inventory operation could not be completed." : error.message }, { status });
   }
