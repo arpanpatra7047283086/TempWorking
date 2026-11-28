@@ -233,49 +233,66 @@ export async function POST(request) {
     }
 
     if (body.action === "sale") {
-      const productId = String(body.productId || "");
-      const quantity = Number(body.quantity);
-      if (!safeObjectId(productId) || !numeric(quantity)) return Response.json({ error: "Product and a positive whole quantity are required." }, { status: 400 });
-      if (!Number.isInteger(quantity)) return Response.json({ error: "Quantity must be a whole number." }, { status: 400 });
-      const product = await products.findOne({ _id: objectId(productId), active: true });
-      if (!product) return Response.json({ error: "Product not found." }, { status: 404 });
-      if (quantity > 1000000) return Response.json({ error: "Quantity exceeds the allowed limit." }, { status: 400 });
+      const requestedItems = Array.isArray(body.items) ? body.items : [{ productId: body.productId, quantity: body.quantity }];
+      if (!requestedItems.length || requestedItems.length > 100) return Response.json({ error: "Add between 1 and 100 products to the bill." }, { status: 400 });
+      const quantityByProduct = new Map();
+      for (const item of requestedItems) {
+        const productId = String(item.productId || "");
+        const quantity = Number(item.quantity);
+        if (!safeObjectId(productId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000000) return Response.json({ error: "Each product needs a valid positive whole quantity." }, { status: 400 });
+        quantityByProduct.set(productId, (quantityByProduct.get(productId) || 0) + quantity);
+      }
+      if ([...quantityByProduct.values()].reduce((sum, quantity) => sum + quantity, 0) > 1000000) return Response.json({ error: "A bill cannot contain more than 1,000,000 units." }, { status: 400 });
+      const productIds = [...quantityByProduct.keys()];
+      const productRows = await products.find({ _id: { $in: productIds.map(objectId) }, active: true }).toArray();
+      const productById = new Map(productRows.map((product) => [product._id.toString(), product]));
+      if (productById.size !== productIds.length) return Response.json({ error: "One or more products are no longer available." }, { status: 404 });
       const discount = Number(body.discount || 0);
       const taxPercent = Number(body.taxPercent || 0);
       const paymentMethod = String(body.paymentMethod || "cash");
+      const customerName = String(body.customerName || "").trim().slice(0, 120);
+      const customerPhone = String(body.customerPhone || "").trim().slice(0, 40);
+      const customerAddress = String(body.customerAddress || "").trim().slice(0, 500);
+      if (Array.isArray(body.items) && (!customerName || !/^[+()\d\s-]{7,40}$/.test(customerPhone) || customerPhone.replace(/\D/g, "").length < 7)) return Response.json({ error: "Enter a customer name and a valid phone number." }, { status: 400 });
       if (!numeric(discount, 0) || discount > 10000000 || !numeric(taxPercent, 0) || taxPercent > 28 || !["cash", "upi", "card", "bank"].includes(paymentMethod)) return Response.json({ error: "Invalid discount, tax, or payment method." }, { status: 400 });
       if (discount > 0 && identity.role !== "SUPER_ADMIN" && !identity.permissions?.includes("billing")) return Response.json({ error: "Discounts require billing permission." }, { status: 403 });
       const client = db.client;
       const session = client.startSession();
       let saleId;
       let invoiceNumber;
-      let saleTotal = 0;
+      let saleRecord;
       try {
         await session.withTransaction(async () => {
-          const eligible = await batches.find({ shopId, productId, availableQty: { $gt: 0 }, expiryDate: { $gt: now } }, { session }).sort({ expiryDate: 1, createdAt: 1 }).toArray();
-          if (eligible.reduce((sum, batch) => sum + batch.availableQty, 0) < quantity) throw new Error("Insufficient unexpired stock.");
-          let remaining = quantity;
-          let subtotal = 0;
-          for (const batch of eligible) {
-            if (!remaining) break;
-            const take = Math.min(remaining, batch.availableQty);
-            const result = await batches.updateOne({ _id: batch._id, availableQty: { $gte: take } }, { $inc: { availableQty: -take, soldQty: take }, $set: { updatedAt: now } }, { session });
-            if (!result.modifiedCount) throw new Error("Stock changed during sale; retry the transaction.");
-            const unitPrice = Number(batch.unitPrice) || Number(product.unitPrice) || 0;
-            subtotal += unitPrice * take;
-            remaining -= take;
+          const items = [];
+          for (const [productId, quantity] of quantityByProduct) {
+            const product = productById.get(productId);
+            const eligible = await batches.find({ shopId, productId, availableQty: { $gt: 0 }, expiryDate: { $gt: now } }, { session }).sort({ expiryDate: 1, createdAt: 1 }).toArray();
+            if (eligible.reduce((sum, batch) => sum + batch.availableQty, 0) < quantity) throw new Error(`Insufficient unexpired stock for ${product.name}.`);
+            let remaining = quantity;
+            let subtotal = 0;
+            for (const batch of eligible) {
+              if (!remaining) break;
+              const take = Math.min(remaining, batch.availableQty);
+              const result = await batches.updateOne({ _id: batch._id, availableQty: { $gte: take } }, { $inc: { availableQty: -take, soldQty: take }, $set: { updatedAt: now } }, { session });
+              if (!result.modifiedCount) throw new Error("Stock changed during sale; retry the transaction.");
+              const unitPrice = Number(batch.unitPrice) || Number(product.unitPrice) || 0;
+              subtotal += unitPrice * take;
+              remaining -= take;
+            }
+            items.push({ productId, productName: product.name, productSku: product.sku || "", quantity, subtotal: Math.round(subtotal * 100) / 100, unitPrice: Math.round((subtotal / quantity) * 100) / 100 });
           }
+          const subtotal = items.reduce((sum, item) => sum + item.subtotal, 0);
           const taxableAmount = Math.max(0, subtotal - discount);
-          const taxAmount = taxableAmount * taxPercent / 100;
+          const taxAmount = Math.round(taxableAmount * taxPercent) / 100;
           const total = Math.round((taxableAmount + taxAmount) * 100) / 100;
-          saleTotal = total;
           saleId = new ObjectId();
           invoiceNumber = `SS-${now.toISOString().slice(0, 10).replaceAll("-", "")}-${saleId.toString().slice(-6).toUpperCase()}`;
-          await db.collection("sales").insertOne({ _id: saleId, invoiceNumber, shopId, productId, quantity, subtotal, discount, taxPercent, taxAmount, total, customerName: String(body.customerName || "").trim().slice(0, 120), paymentMethod, createdAt: now, actorId: identity.id, actorName: identity.name }, { session });
-          await audit.insertOne({ action: "SALE_COMPLETED", actorId: identity.id, actorName: identity.name, actorRole: identity.role, shopId, reference: saleId.toString(), createdAt: now, changes: { product: product.name, quantity, subtotal, discount, taxPercent, total, invoiceNumber } }, { session });
+          saleRecord = { _id: saleId, invoiceNumber, shopId, productId: items[0].productId, quantity: items.reduce((sum, item) => sum + item.quantity, 0), items, subtotal, discount, taxPercent, taxAmount, total, customerName, customerPhone, customerAddress, paymentMethod, createdAt: now, actorId: identity.id, actorName: identity.name };
+          await db.collection("sales").insertOne(saleRecord, { session });
+          await audit.insertOne({ action: "SALE_COMPLETED", actorId: identity.id, actorName: identity.name, actorRole: identity.role, shopId, reference: saleId.toString(), createdAt: now, changes: { products: items.map(({ productName, quantity }) => ({ productName, quantity })), subtotal, discount, taxPercent, total, invoiceNumber } }, { session });
         });
       } finally { await session.endSession(); }
-      return Response.json({ ok: true, id: saleId.toString(), invoiceNumber, total: saleTotal }, { status: 201 });
+      return Response.json({ ok: true, id: saleId.toString(), invoiceNumber, total: saleRecord.total, sale: { ...saleRecord, _id: saleId.toString() } }, { status: 201 });
     }
     return Response.json({ error: "Unsupported inventory action." }, { status: 400 });
   } catch (error) {
